@@ -15,19 +15,27 @@ from decodense.properties import (
     _xc_ao_deriv,
     _e_nuc,
 )
-from pyscf import gto, dft
+from pyscfad import gto as ad_gto, dft as ad_dft
+from pyscf import gto as pyscf_gto, dft as pyscf_dft
+from pyscfad.dft import numint
 from pyscf.dft import numint
+
 
 
 # mf fixtures
 # dft water
 @pytest.fixture
-def mf_h2o_dft():
-    mol = gto.M(
+def mf_h2o_dft(backend):
+    if backend == "pyscf":
+        mol = pyscf_gto.M(
+            verbose=0, output=None, basis="sto-3g", symmetry=True, atom="geom/h2o.xyz"
+        )
+        return pyscf_dft.RKS(mol, xc="pbe0").run()
+    mol = ad_gto.Mole(
         verbose=0, output=None, basis="sto-3g", symmetry=True, atom="geom/h2o.xyz"
     )
-    mf = dft.RKS(mol, xc="pbe0").run()
-    return mf
+    mol.build()
+    return ad_dft.RKS(mol, xc="pbe0").run()
 
 
 # mock molecule
@@ -105,7 +113,8 @@ def test_h_core(mf_h2o_rhf):
 # _get_nuc
 # individual atomic potentials must sum to pyscf's total nuclear potential
 def test_get_nuc_matches_pyscf():
-    mol = gto.M(atom="Li 0 0 0; H 0 0 1.0", basis="sto-3g", unit="bohr", verbose=0)
+    mol = ad_gto.Mole(atom="Li 0 0 0; H 0 0 1.0", basis="sto-3g", unit="bohr", verbose=0)
+    mol.build()
     sub_nuc = _get_nuc(mol)
     total = sub_nuc.sum(axis=0)
     assert np.allclose(total, mol.intor("int1e_nuc"), atol=1e-10)
@@ -148,12 +157,11 @@ def test_make_rho():
 # electron density must match pyscf's reference value for gga
 def test_make_rho_gga(mf_h2o_dft):
     mol = mf_h2o_dft.mol
-    grids = dft.Grids(mol)
-    grids.build()
+    grids = mf_h2o_dft.grids
     ao_value = numint.eval_ao(mol, grids.coords, deriv=1)
     rdm1 = mf_h2o_dft.make_rdm1()
     c0, c1, rho = _make_rho(ao_value, rdm1, "GGA")
-    rho_ref = numint.eval_rho(mol, ao_value, rdm1, xctype="GGA")
+    rho_ref = numint.eval_rho(mol, ao_value, np.asarray(rdm1), xctype="GGA")
     assert np.allclose(rho, rho_ref, atol=1e-10)
 
 

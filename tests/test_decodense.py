@@ -2,36 +2,52 @@
 # -*- coding: utf-8 -*
 
 import numpy as np
+import jax.numpy as jnp
 import pytest
 from decodense.decodense import main
 from decodense.tools import mf_info
 from decodense.decomp import DecompCls
-from pyscf import gto, scf
+from pyscf import gto as pyscf_gto, scf as pyscf_scf
+from pyscfad import gto as ad_gto, scf as ad_scf
 
 
 # mf fixtures
 # rhf water with permuted order of atoms
 @pytest.fixture
-def mf_h2o_permute():
-    mol = gto.M(
+def mf_h2o_permute(backend):
+    if backend == "pyscf":
+        mol = pyscf_gto.M(
+            verbose=0,
+            output=None,
+            basis="sto-3g",
+            symmetry=True,
+            atom="geom/h2o_permute.xyz",
+        )
+        return pyscf_scf.RHF(mol).run()
+    mol = ad_gto.Mole(
         verbose=0,
         output=None,
         basis="sto-3g",
         symmetry=True,
         atom="geom/h2o_permute.xyz",
     )
-    mf = scf.RHF(mol).run()
-    return mf
+    mol.build()
+    return ad_scf.RHF(mol).run()
 
 
 # rohf lithium
 @pytest.fixture
-def mf_li_rohf():
-    mol = gto.M(
+def mf_li_rohf(backend):
+    if backend == "pyscf":
+        mol = pyscf_gto.M(
+            verbose=0, output=None, spin=1, basis="sto-3g", symmetry=True, atom="Li 0 0 0"
+        )
+        return pyscf_scf.ROHF(mol).run()
+    mol = ad_gto.Mole(
         verbose=0, output=None, spin=1, basis="sto-3g", symmetry=True, atom="Li 0 0 0"
     )
-    mf = scf.ROHF(mol).run()
-    return mf
+    mol.build()
+    return ad_scf.ROHF(mol).run()
 
 
 # atomic reference energies
@@ -101,10 +117,11 @@ def test_main_rohf_mo_occ(mf_li_rohf, atom_ref):
 
 # orbitals partitioning must give the same result for non-Aufbau occupation
 def test_main_orbitals_non_aufbau():
-    mol = gto.M(
+    mol = ad_gto.Mole(
         verbose=0, output=None, basis="sto-3g", symmetry=True, atom="geom/h2o.xyz"
     )
-    mf_u = scf.UHF(mol).run()
+    mol.build()
+    mf_u = ad_scf.UHF(mol).run()
     occ_a = mf_u.mo_occ[0].copy()
     occ_a[4] = 0.0
     occ_a[5] = 1.0

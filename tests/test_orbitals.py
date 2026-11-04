@@ -4,14 +4,25 @@
 import numpy as np
 import pytest
 from decodense.orbitals import _population_becke, _population_mul, assign_rdm1s
-from pyscf import gto, scf
+from pyscf import gto as pyscf_gto, scf as pyscf_scf
+from pyscfad import gto as ad_gto, scf as ad_scf
 
 
 # mf fixtures
 # uhf OH
 @pytest.fixture
-def mf_oh():
-    mol = gto.M(
+def mf_oh(backend):
+    if backend == "pyscf":
+        mol = pyscf_gto.Mole(
+            verbose=0,
+            output=None,
+            spin=1,
+            basis="sto-3g",
+            atom="O 0 0 0; H 0 0 1.8",
+            unit="bohr",
+        )
+        return pyscf_scf.UHF(mol).run()
+    mol = ad_gto.Mole(
         verbose=0,
         output=None,
         spin=1,
@@ -19,8 +30,8 @@ def mf_oh():
         atom="O 0 0 0; H 0 0 1.8",
         unit="bohr",
     )
-    mf = scf.UHF(mol).run()
-    return mf
+    mol.build()
+    return ad_scf.UHF(mol).run()
 
 
 # mock molecule
@@ -59,7 +70,9 @@ def test_assign_rdm1s_h2o(mf_h2o_rhf):
     )
     assert np.array_equal(weights[1], weights[0])
     assert np.allclose(weights[0].sum(axis=1), 1.0)
-    pop_ref = mf_h2o_rhf.mol.atom_charges() - mf_h2o_rhf.mulliken_pop(verbose=0)[1]
+    pop_ref = mf_h2o_rhf.mol.atom_charges() - mf_h2o_rhf.mulliken_pop(
+        dm=np.asarray(mf_h2o_rhf.make_rdm1()), verbose=0
+    )[1]
     assert np.allclose(weights[0].sum(axis=0) + weights[1].sum(axis=0), pop_ref)
 
 

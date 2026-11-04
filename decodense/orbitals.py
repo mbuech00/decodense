@@ -5,6 +5,8 @@
 orbitals module
 """
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from pyscf import gto, scf, dft, lo
 from pyscf.pbc import dft as pbc_dft
@@ -13,18 +15,27 @@ from pyscf.pbc import scf as pbc_scf
 from typing import Union
 
 from .tools import dim, contract, logger
+from pyscfad.lo import iao as ad_iao
+from pyscfad.lo import orth as ad_orth
+from pyscfad import ops
+
+def _is_ad_mol(mol) -> bool:
+    """
+    this function returns True if mol is a pyscfad object
+    """
+    return hasattr(mol, "coords")
 
 
 def assign_rdm1s(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT, pbc_scf.hf.RHF, pbc_dft.rks.RKS],
-    mo_coeff: tuple[np.ndarray, np.ndarray],
-    mo_occ: tuple[np.ndarray, np.ndarray],
+    mo_coeff: tuple[jnp.ndarray, jnp.ndarray],
+    mo_occ: tuple[jnp.ndarray, jnp.ndarray],
     minao: str,
     pop_method: str,
     ndo: bool,
     verbose: int,
-) -> list[np.ndarray]:
+) -> list[jnp.ndarray]:
     """
     this function returns a list of population weights of each spin-orbital on the
     individual atoms
@@ -48,6 +59,10 @@ def assign_rdm1s(
     # molecular dimensions
     alpha, beta = dim(mo_occ)
 
+    # pyscfad or pyscf iao/orth implementation
+    iao_lib = ad_iao if _is_ad_mol(mol) else lo.iao
+    orth_lib = ad_orth if _is_ad_mol(mol) else lo.orth
+
     # mol object projected into minao basis
     if pop_method == "iao":
         # ndo assertion
@@ -55,7 +70,7 @@ def assign_rdm1s(
             raise NotImplementedError(
                 "IAO-based populations for NDOs is not implemented"
             )
-        pmol = lo.iao.reference_mol(mol, minao=minao)
+        pmol = iao_lib.reference_mol(mol, minao=minao)
     else:
         pmol = mol
 
@@ -71,7 +86,7 @@ def assign_rdm1s(
     else:
         ovlp = np.eye(pmol.nao_nr())
 
-    def get_weights(mo: np.ndarray, mocc: np.ndarray) -> np.ndarray:
+    def get_weights(mo: jnp.ndarray, mocc: jnp.ndarray) -> jnp.ndarray:
         """
         this function computes the full set of population weights
         """
@@ -99,10 +114,12 @@ def assign_rdm1s(
             mf_becke = mol.RKS()
             grid_coords, grid_weights = mf_becke.grids.get_partition(mol, concat=False)
             ni = mf_becke._numint
-        charge_matrix = np.zeros([natm, pmol.nao_nr(), pmol.nao_nr()], dtype=np.float64)
+        charge_matrix = np.zeros(
+            [natm, pmol.nao_nr(), pmol.nao_nr()], dtype=jnp.float64
+        )
         for j in range(natm):
             ao = ni.eval_ao(mol, grid_coords[j], deriv=0)
-            aow = np.einsum("pi,p->pi", ao, grid_weights[j])
+            aow = jnp.einsum("pi,p->pi", ao, grid_weights[j])
             charge_matrix[j] = contract("ki,kj->ij", aow, ao)
 
     # loop over spin
@@ -114,20 +131,20 @@ def assign_rdm1s(
         elif pop_method == "lowdin":
             mo = contract(
                 "ki,kl,lj->ij",
-                lo.orth.orth_ao(pmol, method="lowdin", s=s),
+                lo.orth.orth_ao(pmol, method="lowdin", s=ops.to_numpy(s)),
                 s,
                 mo_coeff[i][:, spin_mo],
             )
         elif pop_method == "meta_lowdin":
             mo = contract(
                 "ki,kl,lj->ij",
-                lo.orth.orth_ao(pmol, method="meta_lowdin", s=s),
+                lo.orth.orth_ao(pmol, method="meta_lowdin", s=ops.to_numpy(s)),
                 s,
                 mo_coeff[i][:, spin_mo],
             )
         elif pop_method == "iao":
-            iao = lo.iao.iao(mol, mo_coeff[i][:, spin_mo], minao=minao)
-            iao = lo.vec_lowdin(iao, s)
+            iao = iao_lib.iao(mol, mo_coeff[i][:, spin_mo], minao=minao)
+            iao = orth_lib.vec_lowdin(iao, s)
             mo = contract("ki,kl,lj->ij", iao, s, mo_coeff[i][:, spin_mo])
         elif pop_method == "becke":
             mo = mo_coeff[i][:, spin_mo]
@@ -151,7 +168,8 @@ def assign_rdm1s(
         labels = [f"{pmol.atom_pure_symbol(k)}{k}" for k in range(pmol.natm)]
 
         # atomic populations (sum over both spins, also correct for rhf)
-        total = np.sum(weights[0], axis=0) + np.sum(weights[1], axis=0)
+        total = ops.to_numpy(jnp.sum(weights[0], axis=0) + jnp.sum(weights[1], axis=0))
+        weights_np = [ops.to_numpy(w) for w in weights]
         logger.info("\n *** atomic population ***")
         for k in range(pmol.natm):
             logger.info(f"  {labels[k]:>8s}   {total[k]:10.5f}")
@@ -178,7 +196,7 @@ def assign_rdm1s(
                     for m, j in enumerate(spin_mo):
                         f.write(
                             f"  {'a' if i == 0 else 'b':>4s} {j:>6d} "
-                            + " ".join(f"{w:10.5f}" for w in weights[i][m])
+                            + " ".join(f"{w:10.5f}" for w in weights_np[i][m])
                             + "\n"
                         )
                     if rhf:
@@ -234,22 +252,27 @@ def _unique_filename(stem: str, ext: str = ".txt") -> str:
 
 
 def _population_mul(
-    natm: int, ao_labels: list[tuple[int, str, str, str]], pop: np.ndarray
-) -> np.ndarray:
+    natm: int, ao_labels: list[tuple[int, str, str, str]], pop: jnp.ndarray
+) -> jnp.ndarray:
     """
     this function returns the mulliken populations on the individual atoms
     """
-    # init populations
-    populations = np.zeros((pop.shape[1], natm), dtype=np.float64)
 
-    # loop over AOs
-    for ao_pop, k in zip(pop, ao_labels):
-        populations[:, k[0]] += ao_pop
-
+    atom_idx = [k[0] for k in ao_labels]
+    populations = jnp.stack(
+        [
+            jnp.sum(
+                pop[np.array([i for i in range(len(atom_idx)) if atom_idx[i] == a])],
+                axis=0,
+            )
+            for a in range(natm)
+        ],
+        axis=1,
+    )
     return populations
 
 
-def _population_becke(charge_matrix: np.ndarray, orbs: np.ndarray) -> np.ndarray:
+def _population_becke(charge_matrix: np.ndarray, orbs: np.ndarray) -> jnp.ndarray:
     """
     this function returns the becke populations on the individual atoms
     """

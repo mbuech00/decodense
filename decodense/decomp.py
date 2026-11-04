@@ -5,6 +5,8 @@
 decomp module
 """
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from pyscf import gto, scf, dft
 from pyscf.pbc import gto as pbc_gto
@@ -138,15 +140,25 @@ class DecompCls:
         self.unit = unit
         self.atom_ref = atom_ref
         # set internal defaults
-        self.res: dict[str, Union[np.ndarray, list[np.ndarray]]] = {}
+        self.res: dict[str, Union[jnp.ndarray, list[jnp.ndarray]]] = {}
 
 
 def sanity_check(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT, pbc_scf.RHF],
     decomp: DecompCls,
-    mo_coeff: Union[np.ndarray, tuple[np.ndarray, np.ndarray]],
-    mo_occ: Optional[Union[np.ndarray, tuple[np.ndarray, np.ndarray]]],
+    mo_coeff: Union[
+        np.ndarray,
+        jnp.ndarray,
+        tuple[Union[np.ndarray, jnp.ndarray], Union[np.ndarray, jnp.ndarray]],
+    ],
+    mo_occ: Optional[
+        Union[
+            np.ndarray,
+            jnp.ndarray,
+            tuple[Union[np.ndarray, jnp.ndarray], Union[np.ndarray, jnp.ndarray]],
+        ]
+    ],
 ):
     """
     this function performs sanity checks of decomp attributes
@@ -288,11 +300,13 @@ def sanity_check(
                 'real atomic energies formatted as { "atom_label" : atomic_energy }'
             )
     # mo coefficients
-    if not isinstance(mo_coeff, np.ndarray) and not isinstance(mo_coeff, tuple):
+    if not isinstance(mo_coeff, (np.ndarray, jnp.ndarray)) and not isinstance(
+        mo_coeff, tuple
+    ):
         raise TypeError(
             "invalid mo coefficients. must be a numpy array or tuple of numpy arrays"
         )
-    if isinstance(mo_coeff, np.ndarray):
+    if isinstance(mo_coeff, (np.ndarray, jnp.ndarray)):
         if mo_coeff.ndim != 2 and mo_coeff.ndim != 3:
             raise ValueError(
                 "invalid mo coefficients. must be a numpy array of dimension 2 or 3"
@@ -300,8 +314,8 @@ def sanity_check(
     elif isinstance(mo_coeff, tuple):
         if (
             len(mo_coeff) != 2
-            or not isinstance(mo_coeff[0], np.ndarray)
-            or not isinstance(mo_coeff[1], np.ndarray)
+            or not isinstance(mo_coeff[0], (np.ndarray, jnp.ndarray))
+            or not isinstance(mo_coeff[1], (np.ndarray, jnp.ndarray))
         ):
             raise TypeError(
                 "invalid mo coefficients. must be a tuple of two numpy arrays"
@@ -309,13 +323,13 @@ def sanity_check(
     # mo occupation
     if (
         mo_occ is not None
-        and not isinstance(mo_occ, np.ndarray)
+        and not isinstance(mo_occ, (np.ndarray, jnp.ndarray))
         and not isinstance(mo_occ, tuple)
     ):
         raise TypeError(
             "invalid mo occupation. must be a numpy array or tuple of numpy arrays"
         )
-    if isinstance(mo_occ, np.ndarray):
+    if isinstance(mo_occ, (np.ndarray, jnp.ndarray)):
         if mo_occ.ndim != 1 and mo_occ.ndim != 2:
             raise ValueError(
                 "invalid mo occupation. must be a numpy array of dimension 1 or 2"
@@ -323,8 +337,8 @@ def sanity_check(
     elif isinstance(mo_occ, tuple):
         if (
             len(mo_occ) != 2
-            or not isinstance(mo_occ[0], np.ndarray)
-            or not isinstance(mo_occ[1], np.ndarray)
+            or not isinstance(mo_occ[0], (np.ndarray, jnp.ndarray))
+            or not isinstance(mo_occ[1], (np.ndarray, jnp.ndarray))
         ):
             raise TypeError(
                 "invalid mo occupation. must be a tuple of two numpy arrays"

@@ -5,6 +5,8 @@
 properties module
 """
 
+import jax
+import jax.numpy as jnp
 import copy
 import numpy as np
 from itertools import starmap
@@ -19,6 +21,9 @@ from typing import Union, Any, Optional
 from .pbctools import ewald_e_nuc, get_nuc_pbc
 from .tools import dim, make_rdm1, orbsym, contract
 from .decomp import CompKeys
+
+from pyscfad.dft import libxc as ad_libxc
+from pyscfad import ops
 
 # block size in _mm_pot()
 BLKSIZE = 200
@@ -57,18 +62,18 @@ def prop_tot(
         pbc_dft.rks.RKS,
         pbc_dft.uks.UKS,
     ],
-    mo_coeff: tuple[np.ndarray, np.ndarray],
-    mo_occ: tuple[np.ndarray, np.ndarray],
-    rdm1: Optional[np.ndarray],
+    mo_coeff: tuple[jnp.ndarray, jnp.ndarray],
+    mo_occ: tuple[jnp.ndarray, jnp.ndarray],
+    rdm1: Optional[jnp.ndarray],
     minao: str,
     pop_method: str,
     prop_type: str,
     part_method: Optional[str],
     ndo: bool,
     gauge_origin: np.ndarray,
-    weights: Optional[list[np.ndarray]],
+    weights: Optional[list[jnp.ndarray]],
     atom_ref: Optional[dict] = None,
-) -> dict[str, Union[np.ndarray, list[np.ndarray]]]:
+) -> dict[str, Union[jnp.ndarray, list[jnp.ndarray]]]:
     """
     this function returns atom-decomposed and orbital-decomposed mean-field properties
     """
@@ -79,7 +84,7 @@ def prop_tot(
 
     # restricted reference
     if mo_occ[0].size == mo_occ[1].size:
-        restrict = np.allclose(mo_coeff[0], mo_coeff[1]) and np.allclose(
+        restrict = jnp.allclose(mo_coeff[0], mo_coeff[1]) and jnp.allclose(
             mo_occ[0], mo_occ[1]
         )
     else:
@@ -97,15 +102,15 @@ def prop_tot(
 
     # compute total 1-RDMs (AO basis)
     if rdm1 is None:
-        rdm1 = rdm1_tot = np.array(
+        rdm1 = rdm1_tot = jnp.array(
             [make_rdm1(mo_coeff[0], mo_occ[0]), make_rdm1(mo_coeff[1], mo_occ[1])]
         )
     else:
-        rdm1_tot = np.array(
+        rdm1_tot = jnp.array(
             [make_rdm1(mo_coeff[0], mo_occ[0]), make_rdm1(mo_coeff[1], mo_occ[1])]
         )
     if rdm1.ndim == 2:
-        rdm1 = np.array([rdm1, rdm1]) * 0.5
+        rdm1 = jnp.array([rdm1, rdm1]) * 0.5
 
     # mol object projected into minao basis
     if pop_method == "iao":
@@ -126,7 +131,7 @@ def prop_tot(
     kin, nuc, sub_nuc = _h_core(mol, mf)
 
     # get possible solvent contributions
-    pot_solv, nuc_solv, vdW_solv = _solvent(mol, mf, np.sum(rdm1, axis=0))
+    pot_solv, nuc_solv, vdW_solv = _solvent(mol, mf, jnp.sum(rdm1, axis=0))
 
     # fock potential
     if hasattr(mf, "vj"):
@@ -136,27 +141,27 @@ def prop_tot(
         else:
             _, vk = mf.get_jk(
                 mol=mol,
-                dm=np.sum(rdm1, axis=0) if restrict else rdm1,
+                dm=jnp.sum(rdm1, axis=0) if restrict else rdm1,
                 with_j=False,
                 with_k=not dft_calc,
             )
     else:
         vj, vk = mf.get_jk(
-            mol=mol, dm=np.sum(rdm1, axis=0) if restrict else rdm1, with_k=not dft_calc
+            mol=mol, dm=jnp.sum(rdm1, axis=0) if restrict else rdm1, with_k=not dft_calc
         )
 
     # class for xc parameters
     class XCParams:
-        grid_weights: np.ndarray
-        grid_weights_nlc: np.ndarray
-        ao_value: np.ndarray
-        ao_value_nlc: np.ndarray
-        eps_xc: np.ndarray
-        eps_xc_nlc: Optional[np.ndarray]
-        c0_tot: np.ndarray
-        c1_tot: Optional[np.ndarray]
-        c0_vv10: np.ndarray
-        c1_vv10: Optional[np.ndarray]
+        grid_weights: jnp.ndarray
+        grid_weights_nlc: jnp.ndarray
+        ao_value: jnp.ndarray
+        ao_value_nlc: jnp.ndarray
+        eps_xc: jnp.ndarray
+        eps_xc_nlc: Optional[jnp.ndarray]
+        c0_tot: jnp.ndarray
+        c1_tot: Optional[jnp.ndarray]
+        c0_vv10: jnp.ndarray
+        c1_vv10: Optional[jnp.ndarray]
 
     xc_params: Optional[XCParams] = None
 
@@ -173,7 +178,9 @@ def prop_tot(
         xc_type, ao_deriv = _xc_ao_deriv(mf.xc)
         # update exchange operator wrt range-separated parameter and exact exchange
         # components
-        vk = _vk_dft(mol, mf, mf.xc, np.sum(rdm1, axis=0) if restrict else rdm1, vk, vj)
+        vk = _vk_dft(
+            mol, mf, mf.xc, jnp.sum(rdm1, axis=0) if restrict else rdm1, vk, vj
+        )
         # ao function values on given grid
         xc_params.ao_value = _ao_val(mol, mf.grids.coords, ao_deriv)
         # grid weights
@@ -183,8 +190,8 @@ def prop_tot(
             xc_params.ao_value, rdm1, xc_type
         )
         # evaluate xc energy density
-        xc_spin = 0 if np.allclose(rdm1[0], rdm1[1]) else 1
-        xc_params.eps_xc = dft.libxc.eval_xc(mf.xc, rho_tot, spin=xc_spin)[0]
+        xc_spin = 0 if jnp.allclose(rdm1[0], rdm1[1]) else 1
+        xc_params.eps_xc = ad_libxc.eval_xc(mf.xc, rho_tot, spin=xc_spin)[0]
         # nlc (vv10)
         if isinstance(mol, pbc_gto.Cell):
             xc_params.eps_xc_nlc = None
@@ -194,20 +201,21 @@ def prop_tot(
                 xc_params.ao_value_nlc = _ao_val(mol, mf.nlcgrids.coords, 1)
                 xc_params.grid_weights_nlc = mf.nlcgrids.weights
                 xc_params.c0_vv10, xc_params.c1_vv10, rho_vv10 = _make_rho(
-                    xc_params.ao_value_nlc, np.sum(rdm1, axis=0), "GGA"
+                    xc_params.ao_value_nlc, jnp.sum(rdm1, axis=0), "GGA"
                 )
                 xc_params.eps_xc_nlc = sum(
                     fac
                     * numint._vv10nlc(
-                        rho_vv10,
+                        ops.to_numpy(rho_vv10),
                         mf.nlcgrids.coords,
-                        rho_vv10,
+                        ops.to_numpy(rho_vv10),
                         xc_params.grid_weights_nlc,
                         mf.nlcgrids.coords,
                         nlc_pars,
                     )[0]
                     for nlc_pars, fac in mf._numint.nlc_coeff(nlc_xc)
                 )
+
                 # above approach copies what PySCF does in rks.get_veff and numint.nr_nlc_vxc
             else:
                 xc_params.eps_xc_nlc = None
@@ -224,9 +232,9 @@ def prop_tot(
         this function returns MO-based atom-wise energy/dipole contributions
         """
         # init results
-        res: dict[str, Union[float, np.ndarray]] = {}
+        res: dict[str, Union[float, jnp.ndarray]] = {}
         # atom-specific rdm1
-        rdm1_atom = np.zeros_like(rdm1_tot)
+        rdm1_atom = jnp.zeros_like(rdm1_tot)
         # loop over spins
         if prop_type == "energy" and not restrict:
             res[CompKeys.coul] = 0.0
@@ -239,25 +247,25 @@ def prop_tot(
                 # orbital-specific rdm1
                 rdm1_orb = make_rdm1(orb, mo_occ[i][j])
                 # weighted contribution to rdm1_atom
-                rdm1_atom[i] += (
-                    rdm1_orb * weights[i][m][atom_idx] / np.sum(weights[i][m])
+                rdm1_atom = rdm1_atom.at[i].add(
+                    rdm1_orb * weights[i][m][atom_idx] / jnp.sum(weights[i][m])
                 )
             # coulumb & exchange energy associated with given atom
             if prop_type == "energy" and not restrict:
                 res[CompKeys.coul] += _trace(
-                    np.sum(vj, axis=0), rdm1_atom[i], scaling=0.5
+                    jnp.sum(vj, axis=0), rdm1_atom[i], scaling=0.5
                 )
                 res[CompKeys.exch] -= _trace(vk[i], rdm1_atom[i], scaling=0.5)
         # common energy contributions associated with given atom
         if prop_type == "energy":
-            rdm1_atom_sum = np.sum(rdm1_atom, axis=0)
+            rdm1_atom_sum = jnp.sum(rdm1_atom, axis=0)
             if restrict:
                 res[CompKeys.coul] = _trace(vj, rdm1_atom_sum, scaling=0.5)
                 res[CompKeys.exch] = -_trace(vk, rdm1_atom_sum, scaling=0.25)
             res[CompKeys.kin] = _trace(kin, rdm1_atom_sum)
             res[CompKeys.nuc_att_loc] = _trace(nuc, rdm1_atom_sum, scaling=0.5)
             res[CompKeys.nuc_att_glob] = _trace(
-                sub_nuc[atom_idx], np.sum(rdm1_tot, axis=0), scaling=0.5
+                sub_nuc[atom_idx], jnp.sum(rdm1_tot, axis=0), scaling=0.5
             )
             if pot_solv is not None:
                 res[CompKeys.solvent] = _trace(pot_solv, rdm1_atom_sum)
@@ -269,7 +277,7 @@ def prop_tot(
             if dft_calc and xc_params is not None:
                 # atom-specific rho
                 _, _, rho_atom = _make_rho(
-                    xc_params.ao_value, np.sum(rdm1_atom, axis=0), xc_type
+                    xc_params.ao_value, jnp.sum(rdm1_atom, axis=0), xc_type
                 )
                 # energy from individual atoms
                 res[CompKeys.xc] = _e_xc(
@@ -278,13 +286,13 @@ def prop_tot(
                 # nlc (vv10)
                 if xc_params.eps_xc_nlc is not None:
                     _, _, rho_atom_vv10 = _make_rho(
-                        xc_params.ao_value_nlc, np.sum(rdm1_atom, axis=0), "GGA"
+                        xc_params.ao_value_nlc, jnp.sum(rdm1_atom, axis=0), "GGA"
                     )
                     res[CompKeys.xc_nlc] = _e_xc(
                         xc_params.eps_xc_nlc, xc_params.grid_weights_nlc, rho_atom_vv10
                     )
         elif prop_type == "dipole":
-            res[CompKeys.el] = -_trace(ao_dip, np.sum(rdm1_atom, axis=0))
+            res[CompKeys.el] = -_trace(ao_dip, jnp.sum(rdm1_atom, axis=0))
         # sum up electronic contributions
         if prop_type == "energy":
             res[CompKeys.el] = sum(res.values())
@@ -303,10 +311,10 @@ def prop_tot(
         if prop_type == "energy":
             if restrict:
                 res[CompKeys.coul] = _trace(
-                    vj[select], np.sum(rdm1_tot, axis=0)[select], scaling=0.5
+                    vj[select], jnp.sum(rdm1_tot, axis=0)[select], scaling=0.5
                 )
                 res[CompKeys.exch] = -_trace(
-                    vk[select], np.sum(rdm1_tot, axis=0)[select], scaling=0.25
+                    vk[select], jnp.sum(rdm1_tot, axis=0)[select], scaling=0.25
                 )
             else:
                 res[CompKeys.coul] = 0.0
@@ -314,21 +322,21 @@ def prop_tot(
                 # loop over spins
                 for i, _ in enumerate((alpha, beta)):
                     res[CompKeys.coul] += _trace(
-                        np.sum(vj, axis=0)[select], rdm1_tot[i][select], scaling=0.5
+                        jnp.sum(vj, axis=0)[select], rdm1_tot[i][select], scaling=0.5
                     )
                     res[CompKeys.exch] -= _trace(
                         vk[i][select], rdm1_tot[i][select], scaling=0.5
                     )
-            res[CompKeys.kin] = _trace(kin[select], np.sum(rdm1_tot, axis=0)[select])
+            res[CompKeys.kin] = _trace(kin[select], jnp.sum(rdm1_tot, axis=0)[select])
             res[CompKeys.nuc_att_loc] = _trace(
-                nuc[select], np.sum(rdm1_tot, axis=0)[select], scaling=0.5
+                nuc[select], jnp.sum(rdm1_tot, axis=0)[select], scaling=0.5
             )
             res[CompKeys.nuc_att_glob] = _trace(
-                sub_nuc[atom_idx], np.sum(rdm1_tot, axis=0), scaling=0.5
+                sub_nuc[atom_idx], jnp.sum(rdm1_tot, axis=0), scaling=0.5
             )
             if pot_solv is not None:
                 res[CompKeys.solvent] = _trace(
-                    pot_solv[select], np.sum(rdm1_tot, axis=0)[select]
+                    pot_solv[select], jnp.sum(rdm1_tot, axis=0)[select]
                 )
             if nuc_solv is not None:
                 res[CompKeys.solvent] += nuc_solv[atom_idx]
@@ -368,7 +376,7 @@ def prop_tot(
                     )
         elif prop_type == "dipole":
             res[CompKeys.el] = -_trace(
-                ao_dip[:, select], np.sum(rdm1_tot, axis=0)[select]
+                ao_dip[:, select], jnp.sum(rdm1_tot, axis=0)[select]
             )
         # sum up electronic contributions
         if prop_type == "energy":
@@ -391,7 +399,7 @@ def prop_tot(
                 res[CompKeys.coul] = _trace(vj, rdm1_orb, scaling=0.5)
                 res[CompKeys.exch] = -_trace(vk, rdm1_orb, scaling=0.25)
             else:
-                res[CompKeys.coul] = _trace(np.sum(vj, axis=0), rdm1_orb, scaling=0.5)
+                res[CompKeys.coul] = _trace(jnp.sum(vj, axis=0), rdm1_orb, scaling=0.5)
                 res[CompKeys.exch] = -_trace(vk[spin_idx], rdm1_orb, scaling=0.5)
             res[CompKeys.kin] = _trace(kin, rdm1_orb)
             res[CompKeys.nuc_att] = _trace(nuc, rdm1_orb)
@@ -421,7 +429,7 @@ def prop_tot(
         return res
 
     # perform decomposition
-    prop: dict[str, Union[np.ndarray, list[np.ndarray]]]
+    prop: dict[str, Union[jnp.ndarray, list[jnp.ndarray]]]
     if part_method in ["mo", "ao"]:
         # domain
         domain = np.arange(pmol.natm)
@@ -430,20 +438,20 @@ def prop_tot(
         # init atom-specific energy or dipole arrays
         if prop_type == "energy":
             prop = {
-                comp_key: np.zeros(pmol.natm, dtype=np.float64)
+                comp_key: jnp.zeros(pmol.natm, dtype=jnp.float64)
                 for comp_key in res[0].keys()
             }
         elif prop_type == "dipole":
             prop = {
-                comp_key: np.zeros([pmol.natm, 3], dtype=np.float64)
+                comp_key: jnp.zeros([pmol.natm, 3], dtype=jnp.float64)
                 for comp_key in res[0].keys()
             }
         # collect results
         for k, r in enumerate(res):
             for key, val in r.items():
-                prop[key][k] = val
+                prop[key] = prop[key].at[k].set(val)
         if ndo:
-            prop[CompKeys.struct] = np.zeros_like(prop_nuc_rep)
+            prop[CompKeys.struct] = jnp.zeros_like(prop_nuc_rep)
         else:
             prop[CompKeys.struct] = prop_nuc_rep
         prop[CompKeys.tot] = prop[CompKeys.el] + prop[CompKeys.struct]
@@ -469,23 +477,24 @@ def prop_tot(
         # init orbital-specific energy or dipole array
         if prop_type == "energy":
             prop = {
-                comp_key: [np.zeros(alpha.size), np.zeros(beta.size)]
+                comp_key: [jnp.zeros(alpha.size), jnp.zeros(beta.size)]
                 for comp_key in res[0].keys()
             }
         elif prop_type == "dipole":
             prop = {
                 comp_key: [
-                    np.zeros([alpha.size, 3], dtype=np.float64),
-                    np.zeros([beta.size, 3], dtype=np.float64),
+                    jnp.zeros([alpha.size, 3], dtype=jnp.float64),
+                    jnp.zeros([beta.size, 3], dtype=jnp.float64),
                 ]
                 for comp_key in res[0].keys()
             }
         # collect results
         for k, r in enumerate(res):
             for key, val in r.items():
-                prop[key][domain[k, 0]][domain[k, 2]] = val
+                spin = domain[k, 0]
+                prop[key][spin] = prop[key][spin].at[domain[k, 2]].set(val)
         if ndo:
-            prop[CompKeys.struct] = np.zeros_like(prop_nuc_rep)
+            prop[CompKeys.struct] = jnp.zeros_like(prop_nuc_rep)
         else:
             prop[CompKeys.struct] = prop_nuc_rep
         prop[CompKeys.tot] = prop[CompKeys.el]
@@ -496,7 +505,7 @@ def prop_tot(
         }
 
 
-def _e_nuc(mol: gto.Mole) -> np.ndarray:
+def _e_nuc(mol: gto.Mole) -> jnp.ndarray:
     """
     this function returns the nuclear repulsion energy
     """
@@ -508,13 +517,14 @@ def _e_nuc(mol: gto.Mole) -> np.ndarray:
     return contract("i,ij,j->i", charges, 1.0 / dist, charges) * 0.5
 
 
-def _dip_nuc(mol: gto.Mole, gauge_origin: np.ndarray) -> np.ndarray:
+def _dip_nuc(mol: gto.Mole, gauge_origin: jnp.ndarray) -> jnp.ndarray:
     """
     this function returns the nuclear contribution to the molecular dipole moment
     """
     # coordinates and formal/actual charges of nuclei
     coords = mol.atom_coords()
     form_charges = mol.atom_charges()
+    gauge_origin = np.asarray(gauge_origin, dtype=np.float64)
     return contract("i,ix->ix", form_charges, coords - gauge_origin)
 
 
@@ -553,18 +563,18 @@ def _get_nuc(mol: gto.Mole) -> np.ndarray:
     coords = mol.atom_coords()
     charges = mol.atom_charges()
     # individual atomic potentials
-    sub_nuc = np.zeros([mol.natm, mol.nao_nr(), mol.nao_nr()], dtype=np.float64)
+    sub_nuc = []
     for k in range(mol.natm):
         with mol.with_rinv_origin(coords[k]):
-            sub_nuc[k] = -1.0 * mol.intor("int1e_rinv") * charges[k]
-    return sub_nuc
+            sub_nuc.append(-1.0 * mol.intor("int1e_rinv") * charges[k])
+    return np.stack(sub_nuc)
 
 
 def _solvent(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT, pbc_scf.RHF],
-    rdm1: np.ndarray,
-) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    rdm1: jnp.ndarray,
+) -> tuple[Optional[jnp.ndarray], Optional[jnp.ndarray], Optional[jnp.ndarray]]:
     # initialize
     pot_solv, nuc_solv, vdW_solv = None, None, None
 
@@ -612,7 +622,7 @@ def _solvent(
     return pot_solv, nuc_solv, vdW_solv
 
 
-def _point_charges(mol: gto.Mole, mm_mol: gto.Mole) -> tuple[np.ndarray, np.ndarray]:
+def _point_charges(mol: gto.Mole, mm_mol: gto.Mole) -> tuple[jnp.ndarray, jnp.ndarray]:
     """
     this function returns the full mm potential and the nuclei interaction with the
     point charges (adapted from: qmmm/itrf.py:get_hcore() in PySCF)
@@ -634,19 +644,19 @@ def _point_charges(mol: gto.Mole, mm_mol: gto.Mole) -> tuple[np.ndarray, np.ndar
     # nuclei interaction with point charges
     atom_charges = mol.atom_charges()
     atom_coords = mol.atom_coords()
-    nuc_solv = np.zeros(mol.natm)
+    nuc_solv = jnp.zeros(mol.natm)
     mm_atom_charges = mm_mol.atom_charges()
     mm_atom_coords = mm_mol.atom_coords()
     for j in range(mol.natm):
         q2, r2 = atom_charges[j], atom_coords[j]
-        r = lib.norm(r2 - mm_atom_coords, axis=1)
-        nuc_solv[j] = q2 * np.sum(mm_atom_charges / r)
+        r = jnp.linalg.norm(r2 - mm_atom_coords, axis=1)
+        nuc_solv = nuc_solv.at[j].set(q2 * jnp.sum(mm_atom_charges / r))
     return mm_pot, nuc_solv
 
 
 def _pcm(
-    mol: gto.Mole, rdm1: np.ndarray, solvent_model: solvent.PCM
-) -> tuple[np.ndarray, np.ndarray]:
+    mol: gto.Mole, rdm1: jnp.ndarray, solvent_model: solvent.PCM
+) -> tuple[jnp.ndarray, jnp.ndarray]:
     """
     this function returns the pcm potential matrix and the nuclei interaction with the
     solvent (adapted from: solvent/pcm.py:_get_vind() in PySCF)
@@ -657,7 +667,7 @@ def _pcm(
     if rdm1.shape[0] == 2:
         rdm1 = (rdm1[0] + rdm1[1]).reshape(-1, nao, nao)
     # get the electronic part of the potential
-    vmat_e = 0.5 * solvent_model._get_vind(np.sum(rdm1, axis=0))[1]
+    vmat_e = 0.5 * solvent_model._get_vind(jnp.sum(rdm1, axis=0))[1]
     # calculate the cavity surface charges
     K = solvent_model._intermediates["K"]
     R = solvent_model._intermediates["R"]
@@ -670,11 +680,13 @@ def _pcm(
     qt = np.dot(R.T, vK_1).T
     q_sym = (q + qt) / 2.0
     # get the nuclear part of the potential
-    nuc_solv_pcm = np.zeros(mol.natm)
+    atom_charges = mol.atom_charges()
+    atom_coords = mol.atom_coords()
+    nuc_solv_pcm = jnp.zeros(mol.natm)
     for j in range(mol.natm):
-        q2, r2 = mol.atom_charges()[j], mol.atom_coords()[j]
-        r = lib.norm(r2 - surface["grid_coords"], axis=1)
-        nuc_solv_pcm[j] = 0.5 * q2 * np.sum(q_sym / r)
+        q2, r2 = atom_charges[j], atom_coords[j]
+        r = jnp.linalg.norm(r2 - surface["grid_coords"], axis=1)
+        nuc_solv_pcm = nuc_solv_pcm.at[j].set(0.5 * q2 * jnp.sum(q_sym / r))
     return vmat_e, nuc_solv_pcm
 
 
@@ -694,8 +706,8 @@ def _xc_ao_deriv(xc_func: str) -> tuple[str, int]:
 
 
 def _make_rho_interm1(
-    ao_value: np.ndarray, rdm1: np.ndarray, xc_type: str
-) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    ao_value: np.ndarray, rdm1: jnp.ndarray, xc_type: str
+) -> tuple[jnp.ndarray, Optional[jnp.ndarray]]:
     """
     this function returns the rho intermediates (c0, c1) needed in _make_rho()
     (adpated from: dft/numint.py:eval_rho() in PySCF)
@@ -711,15 +723,15 @@ def _make_rho_interm1(
     else:  # meta-GGA
         ngrids, nao = ao_value[0].shape
         c0 = contract("ik,kj->ij", ao_value[0], rdm1)
-        c1 = np.empty((3, ngrids, nao), dtype=np.float64)
+        c1 = jnp.empty((3, ngrids, nao), dtype=jnp.float64)
         for i in range(1, 4):
-            c1[i - 1] = contract("ik,kj->ij", ao_value[i], rdm1)
+            c1 = c1.at[i - 1].set(contract("ik,kj->ij", ao_value[i], rdm1))
     return c0, c1
 
 
 def _make_rho_interm2(
-    c0: np.ndarray, c1: Optional[np.ndarray], ao_value: np.ndarray, xc_type: str
-) -> np.ndarray:
+    c0: jnp.ndarray, c1: Optional[jnp.ndarray], ao_value: np.ndarray, xc_type: str
+) -> jnp.ndarray:
     """
     this function returns rho from intermediates (c0, c1)
     (adpated from: dft/numint.py:eval_rho() in PySCF)
@@ -734,30 +746,30 @@ def _make_rho_interm2(
     if xctype == "LDA" or xctype == "HF":
         rho = contract("pi,pi->p", ao_value, c0)
     elif xctype in ("GGA", "NLC"):
-        rho = np.empty((4, ngrids), dtype=np.float64)
-        rho[0] = contract("pi,pi->p", c0, ao_value[0])
+        rho = jnp.empty((4, ngrids), dtype=jnp.float64)
+        rho = rho.at[0].set(contract("pi,pi->p", c0, ao_value[0]))
         for i in range(1, 4):
-            rho[i] = contract("pi,pi->p", c0, ao_value[i]) * 2.0
+            rho = rho.at[i].set(contract("pi,pi->p", c0, ao_value[i]) * 2.0)
     else:  # meta-GGA
         assert c1 is not None
-        rho = np.empty((6, ngrids), dtype=np.float64)
-        rho[0] = contract("pi,pi->p", ao_value[0], c0)
-        rho[5] = 0.0
+        rho = jnp.empty((6, ngrids), dtype=jnp.float64)
+        rho = rho.at[0].set(contract("pi,pi->p", ao_value[0], c0))
+        rho = rho.at[5].set(0.0)
         for i in range(1, 4):
-            rho[i] = contract("pi,pi->p", c0, ao_value[i]) * 2.0
-            rho[5] += contract("pi,pi->p", c1[i - 1], ao_value[i])
+            rho = rho.at[i].set(contract("pi,pi->p", c0, ao_value[i]) * 2.0)
+            rho = rho.at[5].add(contract("pi,pi->p", c1[i - 1], ao_value[i]))
         XX, YY, ZZ = 4, 7, 9
         ao_value_2 = ao_value[XX] + ao_value[YY] + ao_value[ZZ]
-        rho[4] = contract("pi,pi->p", c0, ao_value_2)
-        rho[4] += rho[5]
-        rho[4] *= 2.0
-        rho[5] *= 0.5
+        rho = rho.at[4].set(contract("pi,pi->p", c0, ao_value_2))
+        rho = rho.at[4].add(rho[5])
+        rho = rho.at[4].multiply(2.0)
+        rho = rho.at[5].multiply(0.5)
     return rho
 
 
 def _make_rho(
-    ao_value: np.ndarray, rdm1: np.ndarray, xc_type: str
-) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray]:
+    ao_value: np.ndarray, rdm1: jnp.ndarray, xc_type: str
+) -> tuple[jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray]:
     """
     this function returns important dft intermediates, e.g., energy density, grid
     weights, etc.
@@ -767,13 +779,13 @@ def _make_rho(
         c0, c1 = _make_rho_interm1(ao_value, rdm1, xc_type)
         rho = _make_rho_interm2(c0, c1, ao_value, xc_type)
     else:
-        if np.allclose(rdm1[0], rdm1[1]):
+        if jnp.allclose(rdm1[0], rdm1[1]):
             c0, c1 = _make_rho_interm1(ao_value, rdm1[0] * 2.0, xc_type)
             rho = _make_rho_interm2(c0, c1, ao_value, xc_type)
         else:
             c0_a, c1_a = _make_rho_interm1(ao_value, rdm1[0], xc_type)
             c0_b, c1_b = _make_rho_interm1(ao_value, rdm1[1], xc_type)
-            rho = np.stack(
+            rho = jnp.stack(
                 (
                     _make_rho_interm2(c0_a, c1_a, ao_value, xc_type),
                     _make_rho_interm2(c0_b, c1_b, ao_value, xc_type),
@@ -791,10 +803,10 @@ def _vk_dft(
     mol: gto.Mole,
     mf: dft.rks.KohnShamDFT,
     xc_func: str,
-    rdm1: np.ndarray,
-    vk: np.ndarray,
-    vj: np.ndarray,
-) -> np.ndarray:
+    rdm1: jnp.ndarray,
+    vk: jnp.ndarray,
+    vj: jnp.ndarray,
+) -> jnp.ndarray:
     """
     this function returns the appropriate dft exchange operator
     """
@@ -807,7 +819,7 @@ def _vk_dft(
         # scale amount of exact exchange
         vk *= ks_hyb
     else:
-        vk = np.zeros_like(vj)
+        vk = jnp.zeros_like(vj)
     # range separated coulomb operator
     if abs(ks_omega) > 1e-10:
         vk_lr = mf.get_k(mol, rdm1, omega=ks_omega)
@@ -816,7 +828,7 @@ def _vk_dft(
     return vk
 
 
-def _ao_val(mol: gto.Mole, grids_coords: np.ndarray, ao_deriv: int) -> np.ndarray:
+def _ao_val(mol: gto.Mole, grids_coords: jnp.ndarray, ao_deriv: int) -> np.ndarray:
     """
     this function returns ao function values on the given grid
     """
@@ -827,8 +839,8 @@ def _ao_val(mol: gto.Mole, grids_coords: np.ndarray, ao_deriv: int) -> np.ndarra
 
 
 def _trace(
-    op: np.ndarray, rdm1: np.ndarray, scaling: float = 1.0
-) -> Union[float, np.ndarray]:
+    op: jnp.ndarray, rdm1: jnp.ndarray, scaling: float = 1.0
+) -> Union[float, jnp.ndarray]:
     """
     this function returns the trace between an operator and an rdm1
     """
@@ -838,7 +850,7 @@ def _trace(
         return contract("xij,ij->x", op, rdm1) * scaling
 
 
-def _e_xc(eps_xc: np.ndarray, grid_weights: np.ndarray, rho: np.ndarray) -> float:
+def _e_xc(eps_xc: jnp.ndarray, grid_weights: np.ndarray, rho: jnp.ndarray) -> float:
     """
     this function returns a contribution to the exchange-correlation energy from given
     rmd1 (via rho)

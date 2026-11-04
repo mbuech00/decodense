@@ -5,6 +5,8 @@
 tools module
 """
 
+import jax
+import jax.numpy as jnp
 import sys
 import logging
 import os
@@ -13,7 +15,8 @@ import subprocess
 from pyscf import gto, scf, dft, symm
 from pyscf import tools as pyscf_tools
 from pyscf.pbc import gto as pbc_gto
-from typing import Union
+from typing import Union, Optional
+from pyscfad import ops
 
 NATORB_THRES = 1.0e-12
 
@@ -101,21 +104,21 @@ def dim(mo_occ: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
 
 def mf_info(
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT],
-) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+) -> tuple[tuple[jnp.ndarray, jnp.ndarray], tuple[jnp.ndarray, jnp.ndarray]]:
     """
     retrieve mf information (mo coefficients & occupations)
     """
     # dimensions
-    if np.asarray(mf.mo_occ).ndim == 1:
+    if jnp.asarray(mf.mo_occ).ndim == 1:
         # restricted (RHF/ROHF): singly occupied orbitals only hold an alpha electron
-        alpha = np.where(mf.mo_occ > 0.0)[0]
-        beta = np.where(mf.mo_occ > 1.0)[0]
+        alpha = jnp.where(mf.mo_occ > 0.0)[0]
+        beta = jnp.where(mf.mo_occ > 1.0)[0]
     else:
         alpha, beta = dim(mf.mo_occ)
     # mo occupations
-    mo_occ = (np.ones(alpha.size), np.ones(beta.size))
+    mo_occ = (jnp.ones(alpha.size), jnp.ones(beta.size))
     # mo coefficients
-    if np.asarray(mf.mo_coeff).ndim == 2:
+    if jnp.asarray(mf.mo_coeff).ndim == 2:
         mo_coeff = (mf.mo_coeff[:, alpha], mf.mo_coeff[:, beta])
     else:
         mo_coeff = (mf.mo_coeff[0][:, alpha], mf.mo_coeff[1][:, beta])
@@ -127,7 +130,7 @@ def orbsym(mol, mo_coeff):
     """
     this functions returns orbital symmetries
     """
-    if isinstance(mo_coeff, np.ndarray):
+    if isinstance(mo_coeff, (np.ndarray, jnp.ndarray)):
         if mo_coeff.ndim == 2:
             try:
                 orbsymm = np.array(
@@ -171,21 +174,24 @@ def make_rdm1(mo: np.ndarray, occup: np.ndarray) -> np.ndarray:
 
 def make_natorb(
     mol: Union[gto.Mole, pbc_gto.Cell],
-    mo_coeff: np.ndarray,
-    rdm1: np.ndarray,
+    mo_coeff: jnp.ndarray,
+    rdm1: jnp.ndarray,
+    mask_alpha: Optional[np.ndarray] = None,
+    mask_beta: Optional[np.ndarray] = None,
     thres: float = NATORB_THRES,
-) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    return_idx: bool = False,
+) -> tuple[tuple[jnp.ndarray, jnp.ndarray], tuple[jnp.ndarray, jnp.ndarray]]:
     """
     this function returns no coefficients and occupations corresponding
     to given mo coefficients and rdm1
     """
     # reshape mo_coeff and rdm1
     if mo_coeff.ndim == 2:
-        c = np.asarray((mo_coeff,) * 2)
+        c = jnp.asarray((mo_coeff,) * 2)
     else:
         c = mo_coeff
     if rdm1.ndim == 2:
-        d = np.array([rdm1, rdm1]) * 0.5
+        d = jnp.array([rdm1, rdm1]) * 0.5
     else:
         d = rdm1
     # overlap matrix
@@ -196,19 +202,20 @@ def make_natorb(
     # ao to mo transformation of dm
     rdm1_mo = contract("xpi,pq,xqr,rs,xsj->xij", c, s, d, s, c)
     # diagonalize rdm1_mo
-    occ_no, u = np.linalg.eigh(rdm1_mo)
+    occ_no, u = jnp.linalg.eigh(rdm1_mo)
     # transform to no basis
     mo_no = contract("xip,xpj->xij", c, u)
     # retain only significant nos
-    mask_alpha = np.where(np.abs(occ_no[0]) >= thres)[0]
-    mask_beta = np.where(np.abs(occ_no[1]) >= thres)[0]
-    return (
-        mo_no[0][:, mask_alpha],
-        mo_no[1][:, mask_beta],
-    ), (
-        occ_no[0][mask_alpha],
-        occ_no[1][mask_beta],
-    )
+    if mask_alpha is None:
+        mask_alpha = np.where(np.abs(ops.to_numpy(occ_no[0])) >= thres)[0]
+    if mask_beta is None:
+        mask_beta = np.where(np.abs(ops.to_numpy(occ_no[1])) >= thres)[0]
+    mo_coeff_keep = (mo_no[0][:, mask_alpha], mo_no[1][:, mask_beta])
+    mo_occ_keep = (occ_no[0][mask_alpha], occ_no[1][mask_beta])
+    if return_idx:
+        return mo_coeff_keep, mo_occ_keep, (mask_alpha, mask_beta)
+    return mo_coeff_keep, mo_occ_keep
+
 
 
 def write_rdm1(
@@ -316,4 +323,4 @@ def contract(eqn, *tensors):
     """
     interface to optimized einsum operation
     """
-    return np.einsum(eqn, *tensors, optimize=True)
+    return jnp.einsum(eqn, *tensors, optimize=True)

@@ -5,6 +5,8 @@
 main mf_decomp program
 """
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from pyscf import gto, scf, dft
 from pyscf.pbc import dft as pbc_dft
@@ -24,9 +26,9 @@ def main(
     mol: Union[gto.Mole, pbc_gto.Cell],
     decomp: DecompCls,
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT, pbc_scf.hf.RHF, pbc_dft.rks.RKS],
-    mo_coeff: Union[np.ndarray, tuple[np.ndarray, np.ndarray]],
-    mo_occ: Optional[Union[np.ndarray, tuple[np.ndarray, np.ndarray]]] = None,
-    rdm1: Optional[np.ndarray] = None,
+    mo_coeff: Union[jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray]],
+    mo_occ: Optional[Union[jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray]]] = None,
+    rdm1: Optional[jnp.ndarray] = None,
 ) -> ResultsCls:
     """
     main decodense program
@@ -39,7 +41,7 @@ def main(
     logger_config(decomp.verbose)
 
     # ensure mo coefficients are in the correct shape
-    if isinstance(mo_coeff, np.ndarray):
+    if isinstance(mo_coeff, (np.ndarray, jnp.ndarray)):
         if mo_coeff.ndim == 2:
             mo_coeff = 2 * (mo_coeff,)
         else:
@@ -47,15 +49,18 @@ def main(
 
     # assume occupation if not provided
     if mo_occ is None:
-        mo_occ = (np.ones(mo_coeff[0].shape[1]), np.ones(mo_coeff[1].shape[1]))
-    elif isinstance(mo_occ, np.ndarray):
+        mo_occ = (jnp.ones(mo_coeff[0].shape[1]), jnp.ones(mo_coeff[1].shape[1]))
+    elif isinstance(mo_occ, (np.ndarray, jnp.ndarray)):
         if mo_occ.ndim == 1:
-            occ_int = np.rint(mo_occ)
-            if np.allclose(mo_occ, occ_int) and np.isin(occ_int, (0.0, 1.0, 2.0)).all():
+            occ_int = jnp.rint(mo_occ)
+            if (
+                jnp.allclose(mo_occ, occ_int)
+                and jnp.isin(occ_int, jnp.array((0.0, 1.0, 2.0))).all()
+            ):
                 # (RO)HF/(RO)KS occupations: singly occupied orbitals hold an alpha electron
                 mo_occ = (
-                    (occ_int > 0.0).astype(np.float64),
-                    (occ_int > 1.0).astype(np.float64),
+                    (occ_int > 0.0).astype(jnp.float64),
+                    (occ_int > 1.0).astype(jnp.float64),
                 )
             else:
                 # fractional restricted occupations (e.g. natural orbitals): split evenly
