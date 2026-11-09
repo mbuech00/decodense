@@ -45,7 +45,7 @@ def assign_rdm1s(
 
     # rhf reference
     if mo_occ[0].size == mo_occ[1].size:
-        rhf = np.allclose(mo_coeff[0], mo_coeff[1]) and np.allclose(
+        rhf = jnp.allclose(mo_coeff[0], mo_coeff[1]) and jnp.allclose(
             mo_occ[0], mo_occ[1]
         )
     else:
