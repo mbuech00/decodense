@@ -5,6 +5,8 @@
 prop_tools module
 """
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from pyscf import gto, scf, dft, df, lib, solvent
 from pyscf.dft import numint
@@ -12,6 +14,9 @@ from pyscf.pbc import gto as pbc_gto
 from pyscf.pbc import scf as pbc_scf
 from pyscf.pbc.dft import numint as pbc_numint
 from typing import Union, Optional, Iterable, Iterator
+
+from pyscfad.dft import libxc as ad_libxc
+from pyscfad import ops
 
 from .pbctools import get_nuc_pbc
 from .tools import dim, contract, logger
@@ -26,8 +31,8 @@ BLKSIZE = 200
 def _h_core(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT, pbc_scf.RHF],
-    rdm1: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rdm1: jnp.ndarray,
+) -> tuple[np.ndarray, jnp.ndarray, jnp.ndarray]:
     """
     this function returns the kinetic and total nuclear attraction operators, and the
     nuclear attraction energies tr(V_K D) of the individual atomic potentials V_K
@@ -44,7 +49,7 @@ def _h_core(
         # individual atomic potentials
         sub_nuc = get_nuc_pbc(mol, mydf)
         # total nuclear potential
-        nuc = np.sum(sub_nuc, axis=0)
+        nuc = jnp.sum(sub_nuc, axis=0)
         e_nuc = sub_nuc.reshape(sub_nuc.shape[0], -1) @ rdm1.ravel()
     else:
         # kinetic integrals
@@ -66,17 +71,18 @@ def _e_nuc(mol: gto.Mole) -> np.ndarray:
     return contract("i,ij,j->i", charges, 1.0 / dist, charges) * 0.5
 
 
-def _dip_nuc(mol: gto.Mole, gauge_origin: np.ndarray) -> np.ndarray:
+def _dip_nuc(mol: gto.Mole, gauge_origin: jnp.ndarray) -> jnp.ndarray:
     """
     this function returns the nuclear contribution to the molecular dipole moment
     """
     # coordinates and formal/actual charges of nuclei
     coords = mol.atom_coords()
     form_charges = mol.atom_charges()
+    gauge_origin = np.asarray(gauge_origin, dtype=np.float64)
     return contract("i,ix->ix", form_charges, coords - gauge_origin)
 
 
-def _get_nuc(mol: gto.Mole, rdm1: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _get_nuc(mol: gto.Mole, rdm1: jnp.ndarray) -> tuple[np.ndarray, jnp.ndarray]:
     """
     total nuclear potential and nuclear attraction energies tr(V_K D) of the
     individual atomic potentials V_K for molecules (V_K is only stored for one atom
@@ -86,13 +92,14 @@ def _get_nuc(mol: gto.Mole, rdm1: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     coords = mol.atom_coords()
     charges = mol.atom_charges()
     # sum of and traces with individual atomic potentials
-    nuc = np.zeros((mol.nao_nr(), mol.nao_nr()), dtype=np.float64)
-    e_nuc = np.zeros(mol.natm, dtype=np.float64)
+    e_nuc = []
+    sub_nuc = []
     for k in range(mol.natm):
         with mol.with_rinv_origin(coords[k]):
-            sub_nuc = -1.0 * charges[k] * mol.intor_symmetric("int1e_rinv")
-        nuc += sub_nuc
-        e_nuc[k] = np.einsum("ij,ij", sub_nuc, rdm1)
+            sub_nuc.append(-1.0 * mol.intor_symmetric("int1e_rinv") * charges[k])
+        e_nuc.append(jnp.einsum("ij,ij", sub_nuc[k], rdm1))
+    nuc = np.sum(sub_nuc, axis=0)
+    e_nuc = jnp.stack(e_nuc)
     return nuc, e_nuc
 
 
@@ -114,8 +121,8 @@ def _xc_ao_deriv(xc_func: str) -> tuple[str, int]:
 
 
 def _make_rho_interm1(
-    ao_value: np.ndarray, rdm1: np.ndarray, xc_type: str
-) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    ao_value: np.ndarray, rdm1: jnp.ndarray, xc_type: str
+) -> tuple[jnp.ndarray, Optional[jnp.ndarray]]:
     """
     this function returns the rho intermediates (c0, c1) needed in _make_rho()
     (adpated from: dft/numint.py:eval_rho() in PySCF)
@@ -131,15 +138,15 @@ def _make_rho_interm1(
     else:  # meta-GGA
         ngrids, nao = ao_value[0].shape
         c0 = contract("ik,kj->ij", ao_value[0], rdm1)
-        c1 = np.empty((3, ngrids, nao), dtype=np.float64)
+        c1 = jnp.empty((3, ngrids, nao), dtype=jnp.float64)
         for i in range(1, 4):
-            c1[i - 1] = contract("ik,kj->ij", ao_value[i], rdm1)
+            c1 = c1.at[i - 1].set(contract("ik,kj->ij", ao_value[i], rdm1))
     return c0, c1
 
 
 def _make_rho_interm2(
-    c0: np.ndarray, c1: Optional[np.ndarray], ao_value: np.ndarray, xc_type: str
-) -> np.ndarray:
+    c0: jnp.ndarray, c1: Optional[jnp.ndarray], ao_value: np.ndarray, xc_type: str
+) -> jnp.ndarray:
     """
     this function returns rho from intermediates (c0, c1)
     (adpated from: dft/numint.py:eval_rho() in PySCF)
@@ -154,30 +161,30 @@ def _make_rho_interm2(
     if xctype == "LDA" or xctype == "HF":
         rho = contract("pi,pi->p", ao_value, c0)
     elif xctype in ("GGA", "NLC"):
-        rho = np.empty((4, ngrids), dtype=np.float64)
-        rho[0] = contract("pi,pi->p", c0, ao_value[0])
+        rho = jnp.empty((4, ngrids), dtype=jnp.float64)
+        rho = rho.at[0].set(contract("pi,pi->p", c0, ao_value[0]))
         for i in range(1, 4):
-            rho[i] = contract("pi,pi->p", c0, ao_value[i]) * 2.0
+            rho = rho.at[i].set(contract("pi,pi->p", c0, ao_value[i]) * 2.0)
     else:  # meta-GGA
         assert c1 is not None
-        rho = np.empty((6, ngrids), dtype=np.float64)
-        rho[0] = contract("pi,pi->p", ao_value[0], c0)
-        rho[5] = 0.0
+        rho = jnp.empty((6, ngrids), dtype=jnp.float64)
+        rho = rho.at[0].set(contract("pi,pi->p", ao_value[0], c0))
+        rho = rho.at[5].set(0.0)
         for i in range(1, 4):
-            rho[i] = contract("pi,pi->p", c0, ao_value[i]) * 2.0
-            rho[5] += contract("pi,pi->p", c1[i - 1], ao_value[i])
+            rho = rho.at[i].set(contract("pi,pi->p", c0, ao_value[i]) * 2.0)
+            rho = rho.at[5].add(contract("pi,pi->p", c1[i - 1], ao_value[i]))
         XX, YY, ZZ = 4, 7, 9
         ao_value_2 = ao_value[XX] + ao_value[YY] + ao_value[ZZ]
-        rho[4] = contract("pi,pi->p", c0, ao_value_2)
-        rho[4] += rho[5]
-        rho[4] *= 2.0
-        rho[5] *= 0.5
+        rho = rho.at[4].set(contract("pi,pi->p", c0, ao_value_2))
+        rho = rho.at[4].add(rho[5])
+        rho = rho.at[4].multiply(2.0)
+        rho = rho.at[5].multiply(0.5)
     return rho
 
 
 def _make_rho(
-    ao_value: np.ndarray, rdm1: np.ndarray, xc_type: str
-) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray]:
+    ao_value: np.ndarray, rdm1: jnp.ndarray, xc_type: str
+) -> tuple[jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray]:
     """
     this function returns important dft intermediates, e.g., energy density, grid
     weights, etc.
@@ -187,13 +194,13 @@ def _make_rho(
         c0, c1 = _make_rho_interm1(ao_value, rdm1, xc_type)
         rho = _make_rho_interm2(c0, c1, ao_value, xc_type)
     else:
-        if np.allclose(rdm1[0], rdm1[1]):
+        if jnp.allclose(rdm1[0], rdm1[1]):
             c0, c1 = _make_rho_interm1(ao_value, rdm1[0] * 2.0, xc_type)
             rho = _make_rho_interm2(c0, c1, ao_value, xc_type)
         else:
             c0_a, c1_a = _make_rho_interm1(ao_value, rdm1[0], xc_type)
             c0_b, c1_b = _make_rho_interm1(ao_value, rdm1[1], xc_type)
-            rho = np.stack(
+            rho = jnp.stack(
                 (
                     _make_rho_interm2(c0_a, c1_a, ao_value, xc_type),
                     _make_rho_interm2(c0_b, c1_b, ao_value, xc_type),
@@ -211,9 +218,9 @@ def _vk_dft(
     mol: gto.Mole,
     mf: dft.rks.KohnShamDFT,
     xc_func: str,
-    rdm1: np.ndarray,
-    vk: Optional[np.ndarray],
-) -> np.ndarray:
+    rdm1: jnp.ndarray,
+    vk: Optional[jnp.ndarray],
+) -> jnp.ndarray:
     """
     this function returns the appropriate dft exchange operator
     (vk: unscaled exchange operator if already available, otherwise None)
@@ -227,7 +234,7 @@ def _vk_dft(
         # scale amount of exact exchange
         vk *= ks_hyb
     else:
-        vk = np.zeros_like(rdm1)  # rdm1 has the same layout as vk
+        vk = jnp.zeros_like(rdm1)  # rdm1 has the same layout as vk
     # range separated coulomb operator
     if abs(ks_omega) > 1e-10:
         vk_lr = mf.get_k(mol, rdm1, omega=ks_omega)
@@ -247,11 +254,11 @@ def _ao_val(mol: gto.Mole, grids_coords: np.ndarray, ao_deriv: int) -> np.ndarra
 
 
 def _orb_atom_occ(
-    mo_occ: tuple[np.ndarray, np.ndarray],
-    weights: list[np.ndarray],
+    mo_occ: tuple[jnp.ndarray, jnp.ndarray],
+    weights: list[jnp.ndarray],
     spin_mos: tuple[np.ndarray, np.ndarray],
     natm: int,
-) -> list[np.ndarray]:
+) -> list[jnp.ndarray]:
     """
     this function returns the orbital-to-atom occupation factors F[i] - shape
     (nocc_i, natm) - such that rdm1_atom[i,a] = sum_m F[i][m,a] |c_m><c_m|
@@ -259,20 +266,20 @@ def _orb_atom_occ(
     F = []
     for i, spin_mo in enumerate(spin_mos):
         if len(spin_mo) == 0:
-            F.append(np.zeros((0, natm), dtype=np.float64))
+            F.append(jnp.zeros((0, natm), dtype=jnp.float64))
             continue
-        w = np.asarray(weights[i], dtype=np.float64)
-        F.append(mo_occ[i][spin_mo][:, None] * w / np.sum(w, axis=1, keepdims=True))
+        w = jnp.asarray(weights[i], dtype=np.float64)
+        F.append(mo_occ[i][spin_mo][:, None] * w / jnp.sum(w, axis=1, keepdims=True))
     return F
 
 
 def _xc_blocks(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: dft.rks.KohnShamDFT,
-    rdm1: np.ndarray,
+    rdm1: jnp.ndarray,
     xc_type: str,
     ao_deriv: int,
-) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+) -> Iterator[tuple[np.ndarray, jnp.ndarray, jnp.ndarray]]:
     """
     this function yields ao values (without derivatives), weighted xc energy
     densities, w(r) eps_xc(r), and the rho intermediate c0 = ao . D (D summed over
@@ -298,20 +305,20 @@ def _xc_blocks(
                 mol, mf.grids, mol.nao_nr(), ao_deriv, max_memory=max_memory
             )
         )
-    xc_spin = 0 if np.allclose(rdm1[0], rdm1[1]) else 1
+    xc_spin = 0 if jnp.allclose(rdm1[0], rdm1[1]) else 1
     for ao, weight in blocks:
         c0, c1, rho = _make_rho(ao, rdm1, xc_type)
         # c1 is only needed for rho
         del c1
-        eps_xc = dft.libxc.eval_xc(mf.xc, rho, spin=xc_spin, deriv=0)[0]
+        eps_xc = ad_libxc.eval_xc(mf.xc, rho, spin=xc_spin, deriv=0)[0]
         yield (ao if ao.ndim == 2 else ao[0]), weight * eps_xc, c0
         # free c0 before the next block is evaluated
         del c0
 
 
 def _nlc_blocks(
-    mol: gto.Mole, mf: dft.rks.KohnShamDFT, rdm1: np.ndarray
-) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    mol: gto.Mole, mf: dft.rks.KohnShamDFT, rdm1: jnp.ndarray
+) -> list[tuple[np.ndarray, np.ndarray, jnp.ndarray]]:
     """
     this function returns ao values (without derivatives), weighted nlc (vv10)
     energy densities, w(r) eps_nlc(r), and the rho intermediate c0 = ao . D on the nlc
@@ -327,20 +334,28 @@ def _nlc_blocks(
     nlc_xc = mf.xc if mf._numint.libxc.is_nlc(mf.xc) else mf.nlc
     coords, weights = mf.nlcgrids.coords, mf.nlcgrids.weights
     ao_value_nlc = _ao_val(mol, coords, 1)
-    c0_vv10, _, rho_vv10 = _make_rho(ao_value_nlc, np.sum(rdm1, axis=0), "GGA")
+    c0_vv10, _, rho_vv10 = _make_rho(ao_value_nlc, jnp.sum(rdm1, axis=0), "GGA")
     eps_xc_nlc = sum(
-        fac * numint._vv10nlc(rho_vv10, coords, rho_vv10, weights, coords, nlc_pars)[0]
+        fac
+        * numint._vv10nlc(
+            ops.to_numpy(rho_vv10),
+            coords,
+            ops.to_numpy(rho_vv10),
+            weights,
+            coords,
+            nlc_pars,
+        )[0]
         for nlc_pars, fac in mf._numint.nlc_coeff(nlc_xc)
     )
     return [(ao_value_nlc[0], weights * eps_xc_nlc, c0_vv10)]
 
 
 def _xc_partition(
-    blocks: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    blocks: Iterable[tuple[np.ndarray, jnp.ndarray, jnp.ndarray]],
     mol: Union[gto.Mole, pbc_gto.Cell],
-    mo_coeff: tuple[np.ndarray, np.ndarray],
-    mo_occ: tuple[np.ndarray, np.ndarray],
-    weights: Optional[list[np.ndarray]],
+    mo_coeff: tuple[jnp.ndarray, jnp.ndarray],
+    mo_occ: tuple[jnp.ndarray, jnp.ndarray],
+    weights: Optional[list[jnp.ndarray]],
     part_method: Optional[str],
     natm: int,
 ) -> XCPart:
@@ -353,15 +368,15 @@ def _xc_partition(
     if part_method == "ao":
         # ao contributions: e_mu = sum_r w(r) eps(r) chi_mu(r) sum_nu D_munu chi_nu(r)
         # (sum_nu D_munu chi_nu(r) = c0, reused from the evaluation of rho)
-        e_ao = np.zeros(mol.nao_nr(), dtype=np.float64)
+        e_ao = jnp.zeros(mol.nao_nr(), dtype=jnp.float64)
         for ao0, weps, c0 in blocks:
             e_ao += contract("p,pi,pi->i", weps, ao0, c0)
             # free c0 before the next block is evaluated
             del c0
         ao_atm = np.array([lbl[0] for lbl in mol.ao_labels(fmt=None)])
-        return np.bincount(ao_atm, weights=e_ao, minlength=natm)
+        return jnp.bincount(ao_atm, weights=e_ao, minlength=natm)
     # orbital contributions: e_m = sum_r w(r) eps(r) |phi_m(r)|^2
-    e_orb = [np.zeros(spin_mo.size, dtype=np.float64) for spin_mo in spin_mos]
+    e_orb = [jnp.zeros(spin_mo.size, dtype=jnp.float64) for spin_mo in spin_mos]
     for ao0, weps, c0 in blocks:
         for i, spin_mo in enumerate(spin_mos):
             e_orb[i] += weps @ (ao0 @ mo_coeff[i][:, spin_mo]) ** 2
@@ -373,19 +388,19 @@ def _xc_partition(
         F = _orb_atom_occ(mo_occ, weights, spin_mos, natm)
         return sum(e_orb[i] @ F[i] for i in range(2))
     # occupation-weighted orbital contributions (indexed by mo index)
-    e_mo = [np.zeros(mo_occ[i].size, dtype=np.float64) for i in range(2)]
+    e_mo = [jnp.zeros(mo_occ[i].size, dtype=jnp.float64) for i in range(2)]
     for i, spin_mo in enumerate(spin_mos):
-        e_mo[i][spin_mo] = mo_occ[i][spin_mo] * e_orb[i]
+        e_mo[i] = e_mo[i].at[spin_mo].set(mo_occ[i][spin_mo] * e_orb[i])
     return e_mo
 
 
 def _xc_energies(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: dft.rks.KohnShamDFT,
-    mo_coeff: tuple[np.ndarray, np.ndarray],
-    mo_occ: tuple[np.ndarray, np.ndarray],
-    rdm1: np.ndarray,
-    weights: Optional[list[np.ndarray]],
+    mo_coeff: tuple[jnp.ndarray, jnp.ndarray],
+    mo_occ: tuple[jnp.ndarray, jnp.ndarray],
+    rdm1: jnp.ndarray,
+    weights: Optional[list[jnp.ndarray]],
     part_method: Optional[str],
     natm: int,
 ) -> tuple[XCPart, Optional[XCPart]]:
@@ -420,8 +435,8 @@ def _xc_energies(
 def _solvent(
     mol: Union[gto.Mole, pbc_gto.Cell],
     mf: Union[scf.hf.SCF, dft.rks.KohnShamDFT, pbc_scf.RHF],
-    rdm1: np.ndarray,
-) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    rdm1: jnp.ndarray,
+) -> tuple[Optional[jnp.ndarray], Optional[jnp.ndarray], Optional[np.ndarray]]:
     # initialize
     pot_solv, nuc_solv, vdW_solv = None, None, None
 
@@ -502,8 +517,8 @@ def _point_charges(mol: gto.Mole, mm_mol: gto.Mole) -> tuple[np.ndarray, np.ndar
 
 
 def _pcm(
-    mol: gto.Mole, rdm1: np.ndarray, solvent_model: solvent.PCM
-) -> tuple[np.ndarray, np.ndarray]:
+    mol: gto.Mole, rdm1: jnp.ndarray, solvent_model: solvent.PCM
+) -> tuple[jnp.ndarray, np.ndarray]:
     """
     this function returns the pcm potential matrix and the nuclei interaction with the
     solvent (adapted from: solvent/pcm.py:_get_vind() in PySCF)
@@ -514,7 +529,7 @@ def _pcm(
     if rdm1.shape[0] == 2:
         rdm1 = (rdm1[0] + rdm1[1]).reshape(-1, nao, nao)
     # get the electronic part of the potential
-    vmat_e = 0.5 * solvent_model._get_vind(np.sum(rdm1, axis=0))[1]
+    vmat_e = 0.5 * solvent_model._get_vind(jnp.sum(rdm1, axis=0))[1]
     # calculate the cavity surface charges
     K = solvent_model._intermediates["K"]
     R = solvent_model._intermediates["R"]
@@ -536,8 +551,8 @@ def _pcm(
 
 
 def _trace(
-    op: np.ndarray, rdm1: np.ndarray, scaling: float = 1.0
-) -> Union[float, np.ndarray]:
+    op: jnp.ndarray, rdm1: jnp.ndarray, scaling: float = 1.0
+) -> Union[float, jnp.ndarray]:
     """
     this function returns the trace between an operator and an rdm1
     """
@@ -547,9 +562,9 @@ def _trace(
         return contract("xij,ij->x", op, rdm1) * scaling
 
 
-def _mo_diag(op: np.ndarray, c: np.ndarray) -> np.ndarray:
+def _mo_diag(op: jnp.ndarray, c: jnp.ndarray) -> jnp.ndarray:
     """
     this function returns c_m^T op c_m for all columns c_m of c
     (op: (nao, nao) -> shape (nmo,), op: (ncomp, nao, nao) -> shape (ncomp, nmo))
     """
-    return np.sum((op @ c) * c, axis=-2)
+    return jnp.sum((op @ c) * c, axis=-2)

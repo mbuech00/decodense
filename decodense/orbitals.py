@@ -19,6 +19,7 @@ from pyscfad.lo import iao as ad_iao
 from pyscfad.lo import orth as ad_orth
 from pyscfad import ops
 
+
 def _is_ad_mol(mol) -> bool:
     """
     this function returns True if mol is a pyscfad object

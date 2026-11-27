@@ -1,0 +1,228 @@
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# repo root is four levels up, and checks_store_PM lives in loc_orb/molecules
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "molecules"))
+
+from pyscfad import gto, scf
+import pyscfad.scf.hf as adhf
+from pyscfad.tools.linear_solver import gen_gmres_with_default_kwargs
+from pyscfad import config_update
+from pyscfad import dft
+
+import decodense
+import numpy as np
+from functools import partial
+import jax
+import jax.numpy as jnp
+from decodense.tools import mf_info, make_rdm1
+from pyscfad.lo import pipek
+from checks_store_PM import save_values
+
+
+# conv_tol_grad below ~1e-6 is not reachable
+LOC_KWARGS = dict(
+    pop_method="iao",
+    conv_tol=1e-12,
+    conv_tol_grad=1e-6,
+    max_cycle=100,
+)
+
+def localize(mol, mo_coeff):
+    """apply PM localization to each spin channel"""
+    return tuple( pipek.pm(mol, c, **LOC_KWARGS) for i, c in enumerate(mo_coeff))
+
+
+# implicit diff solves for the derivative with GMRES, whose tolerance pyscfad
+# hardcodes to 1e-6
+adhf.gen_gmres = partial(
+    gen_gmres_with_default_kwargs, tol=1e-12, atol=1e-14, maxiter=100
+)
+
+molecules = {
+    "H2O": dict(
+        atom="""
+                O  0.00000000  0.00000000  0.00000000
+                H -0.75390364  0.00000000 -0.58783729
+                H  0.75390364  0.00000000 -0.58783729
+        """,
+        basis="631g",
+    ),
+}
+
+E0 = jnp.zeros(3)
+H = 1e-4  # fd step
+
+
+# -----  HF and DFT  -----
+THEORY = os.environ.get("THEORY", "dft")
+
+# AD modes
+AD_MODE = os.environ.get("AD_MODE", "jacrev")
+JAC = jax.jacrev if AD_MODE == "jacrev" else jax.jacfwd
+IMPLICIT_DIFF = os.environ.get("IMPLICIT_DIFF", "True") == "True"
+
+print(THEORY)
+
+XC_FUNCTIONAL = "pbe"
+
+MF_CLASS = {
+    ("rhf", "hf"): scf.RHF,
+    ("uhf", "hf"): scf.UHF,
+    ("rohf", "hf"): scf.ROHF,
+    ("rhf", "dft"): dft.RKS,
+    ("uhf", "dft"): dft.UKS,
+}
+
+
+def build_mf(mol, method):
+    try:
+        mf = MF_CLASS[(method, THEORY)](mol)
+    except KeyError:
+        raise ValueError(f"no {THEORY} implementation for method={method!r}")
+    if THEORY == "dft":
+        mf.xc = XC_FUNCTIONAL
+    mf.conv_tol = 1.0e-12
+    mf.conv_tol_grad = 1.0e-10
+    mf.verbose = 0
+    return mf
+
+
+def run_molecule(atom, basis, h=H, spin=0, charge=0, method="rhf"):
+    mol_e = gto.Mole()
+    mol_e.atom = atom
+    mol_e.basis = basis
+    mol_e.spin = spin
+    mol_e.charge = charge
+    mol_e.verbose = 0
+    mol_e.build(trace_exp=False, trace_ctr_coeff=False)
+    mf_e = build_mf(mol_e, method)
+    mf_e.kernel()
+    mo_coeff_e, mo_occ_e = mf_info(mf_e)
+    mo_coeff_e = localize(mol_e, mo_coeff_e)
+
+    # --- differentiate through main: orbital response orb_1 ---
+    def energy_at_field(E):
+        mol = gto.Mole()
+        mol.atom = atom
+        mol.basis = basis
+        mol.spin = spin
+        mol.charge = charge
+        mol.verbose = 0
+        mol.build(trace_exp=False, trace_ctr_coeff=False)
+        mf = build_mf(mol, method)
+        h1 = mf.get_hcore()
+        ao_dip = mol.intor_symmetric("int1e_r", comp=3)
+        mf.get_hcore = lambda *a, **k: h1 + jnp.einsum("x,xij->ij", E, ao_dip)
+        mf.kernel()
+        mo_coeff, mo_occ = mf_info(mf)
+        mo_coeff = localize(mol, mo_coeff)
+        decomp = decodense.DecompCls(pop_method="iao", part="atoms", part_method="ao")
+        res = decodense.main(mol, decomp, mf, mo_coeff, mo_occ)
+        return res.el
+
+    with config_update("pyscfad_scf_implicit_diff", IMPLICIT_DIFF):
+        dE_dF = np.array(JAC(energy_at_field)(E0))
+
+    orb_1 = -dE_dF
+
+    # --- dipole moment: energy + field terms, differentiated ---
+    def energy_at_field_full(E):
+        mol = gto.Mole()
+        mol.atom = atom
+        mol.basis = basis
+        mol.spin = spin
+        mol.charge = charge
+        mol.verbose = 0
+        mol.build(trace_exp=False, trace_ctr_coeff=False)
+        mf = build_mf(mol, method)
+        h1 = mf.get_hcore()
+        ao_dip = mol.intor_symmetric("int1e_r", comp=3)
+        mf.get_hcore = lambda *a, **k: h1 + jnp.einsum("x,xij->ij", E, ao_dip)
+        mf.kernel()
+        mo_coeff, mo_occ = mf_info(mf)
+        mo_coeff = localize(mol, mo_coeff)
+        decomp = decodense.DecompCls(pop_method="iao", part="atoms", part_method="ao")
+        res = decodense.main(mol, decomp, mf, mo_coeff, mo_occ)
+        rdm1_tot = make_rdm1(mo_coeff[0], mo_occ[0]) + make_rdm1(mo_coeff[1], mo_occ[1])
+        field_op = jnp.einsum("x,xij->ij", E, ao_dip)
+        ao_labels = mol.ao_labels(fmt=None)
+        e_field_K = []
+        for k in range(mol.natm):
+            select = np.where([atom[0] == k for atom in ao_labels])[0]
+            e_field_K.append(jnp.einsum("ij,ij->", field_op[select], rdm1_tot[select]))
+        e_field_K = jnp.stack(e_field_K)
+        # refurmalted decodense style
+        # ao_atm = np.array([lbl[0] for lbl in mol.ao_labels(fmt=None)])
+        # per_ao = jnp.einsum("ij,ij->i", field_op, rdm1_tot)
+        # e_field_K = jnp.bincount(ao_atm, weights=per_ao, minlength=mol.natm)
+        # nuclear term is exact/linear in E, but we still differentiate it
+        # through the same JAC call, as a consistency check on the AD route
+        mu_nuc_K = jnp.einsum("k,kx->kx", mol.atom_charges(), mol.atom_coords())
+        e_nuc_field_K = -jnp.einsum("x,kx->k", E, mu_nuc_K)
+        return res.el + e_field_K, e_nuc_field_K
+
+    with config_update("pyscfad_scf_implicit_diff", IMPLICIT_DIFF):
+        J_elec, J_nuc = JAC(energy_at_field_full)(E0)
+    mu_K_ad_elec = -np.array(J_elec)
+    mu_K_ad_nuc = -np.array(J_nuc)
+
+    # reference: decodense's own direct dipole formula -- res.el is the
+    # electronic part, res.struct the nuclear part (field-independent, exact,
+    # no AD needed; same formula decodense uses for "tot = el + struct")
+    decomp = decodense.DecompCls(
+        pop_method="iao", part="atoms", part_method="ao", prop="dipole"
+    )
+    res = decodense.main(mol_e, decomp, mf_e, tuple(np.array(c) for c in mo_coeff_e))
+    print(res)
+    mu_direct_elec = np.array(res.el)
+    mu_nuc = np.array(res.struct)
+
+    # dm left to default (mf_e.make_rdm1()), so this is independent of make_rdm1
+    mu_ref = mf_e.dip_moment(unit="AU", verbose=0)
+    mu_ref_nuc = mu_nuc.sum(axis=0)
+    mu_ref_elec = mu_ref - mu_ref_nuc
+    sum_diff = float(
+        np.abs((mu_K_ad_elec.sum(axis=0) + mu_K_ad_nuc.sum(axis=0)) - mu_ref).max()
+    )
+
+    # that difference is exactly orb_1, so decodense + orb_1 gives back the ad result
+    identity_diff = float(np.abs(mu_direct_elec + orb_1 - mu_K_ad_elec).max())
+
+    # not a correctness check: route A and route B are expected to differ by
+    # orb_1, shown here just so the size of that gap is always visible
+    direct_vs_ad = float(np.abs(mu_direct_elec - mu_K_ad_elec).max())
+
+    return {
+        "orb_1": orb_1,
+        "mu_K": mu_K_ad_elec,
+        "mu_K_nuc": mu_K_ad_nuc,
+        "mu_direct": mu_direct_elec,
+        "mu_nuc": mu_nuc,
+        "mu_ref": np.asarray(mu_ref),
+        "mu_ref_elec": np.asarray(mu_ref_elec),
+        "mu_ref_nuc": np.asarray(mu_ref_nuc),
+    }
+
+
+
+all_arrays = {}
+for mol_name, mol_spec in molecules.items():
+    print(f"running {mol_name} ...")
+    arrays = run_molecule(
+        mol_spec["atom"],
+        mol_spec["basis"],
+        H,
+        spin=mol_spec.get("spin", 0),
+        charge=mol_spec.get("charge", 0),
+        method=mol_spec.get("method", "rhf"),
+    )
+    for key, arr in arrays.items():
+        all_arrays[f"{mol_name}|{key}"] = arr
+
+diff_method = ("implicit" if IMPLICIT_DIFF else AD_MODE) + "_pm_naive"
+save_values(THEORY, "ao", diff_method, all_arrays, outdir="save")
+
+

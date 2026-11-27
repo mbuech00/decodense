@@ -70,9 +70,10 @@ def test_assign_rdm1s_h2o(mf_h2o_rhf):
     )
     assert np.array_equal(weights[1], weights[0])
     assert np.allclose(weights[0].sum(axis=1), 1.0)
-    pop_ref = mf_h2o_rhf.mol.atom_charges() - mf_h2o_rhf.mulliken_pop(
-        dm=np.asarray(mf_h2o_rhf.make_rdm1()), verbose=0
-    )[1]
+    pop_ref = (
+        mf_h2o_rhf.mol.atom_charges()
+        - mf_h2o_rhf.mulliken_pop(dm=np.asarray(mf_h2o_rhf.make_rdm1()), verbose=0)[1]
+    )
     assert np.allclose(weights[0].sum(axis=0) + weights[1].sum(axis=0), pop_ref)
 
 

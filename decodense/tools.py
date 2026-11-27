@@ -240,7 +240,6 @@ def make_natorb(
     return mo_coeff_keep, mo_occ_keep
 
 
-
 def write_rdm1(
     mol: gto.Mole,
     part: str,

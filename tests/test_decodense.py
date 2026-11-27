@@ -40,7 +40,12 @@ def mf_h2o_permute(backend):
 def mf_li_rohf(backend):
     if backend == "pyscf":
         mol = pyscf_gto.M(
-            verbose=0, output=None, spin=1, basis="sto-3g", symmetry=True, atom="Li 0 0 0"
+            verbose=0,
+            output=None,
+            spin=1,
+            basis="sto-3g",
+            symmetry=True,
+            atom="Li 0 0 0",
         )
         return pyscf_scf.ROHF(mol).run()
     mol = ad_gto.Mole(
