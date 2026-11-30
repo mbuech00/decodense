@@ -39,7 +39,7 @@ molecules = {
             H -0.75390364  0.00000000 -0.58783729
             H  0.75390364  0.00000000 -0.58783729
         """,
-        basis="631g",
+        basis="pcseg1",
     ),
 }
 
@@ -62,7 +62,7 @@ IMPLICIT_DIFF = os.environ.get("IMPLICIT_DIFF", "False") == "True"
 
 print(THEORY)
 
-XC_FUNCTIONAL = "pbe"
+XC_FUNCTIONAL = "pbe0"
 
 MF_CLASS = {
     ("rhf", "hf"): scf.RHF,
