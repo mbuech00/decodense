@@ -7,7 +7,7 @@ FILES = [
 ]
 
 runs = [
-    {"THEORY": "dft", "AD_MODE": "jacrev", "IMPLICIT_DIFF": "True"},
+    {"THEORY": "dft", "AD_MODE": "jacrev", "IMPLICIT_DIFF": "False"},
 ]
 
 for file in FILES:

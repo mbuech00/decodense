@@ -120,40 +120,6 @@ def atom_table_elecnuc(mu_direct_elec, mu_K_elec, mu_direct_nuc, mu_K_nuc, orb, 
     print("\n".join(lines))
 
 
-def atom_table_total_au(mu_direct, mu_ad, orb, mu_ref, rows, caption, label):
-    """
-    reproduces the old document's table style: mu_direct/mu_ad are the
-    TOTAL (electronic + nuclear) dipole per atom, shown in atomic units
-    (no Debye conversion) -- matches tab:*-can-ocenter in the old writeup.
-    """
-    quantities = [
-        (r"$\mu^{\mathrm{direct}}$", mu_direct),
-        (r"$\mu^{\mathrm{AD}}$", mu_ad),
-        (r"$\mathrm{o}_1$", orb),
-    ]
-    header = " & ".join(r"\multicolumn{3}{c}{%s}" % lbl for lbl, _ in quantities)
-    subheader = " & ".join(["x", "y", "z"] * 3)
-    body = [
-        row + " & " + " & ".join(
-            plain(arr[k, d]) for _, arr in quantities for d in range(3)
-        ) + r" \\"
-        for k, row in enumerate(rows)
-    ]
-    lines = [
-        r"\begin{table}[H]", r"\centering", r"\caption{" + caption + ".}",
-        r"\label{" + label + "}",
-        r"\small", r"\setlength{\tabcolsep}{6pt}", r"\rowcolors{3}{white}{rowstripe}",
-        r"\begin{tabular}{@{}l|ccc|ccc|ccc@{}}", r"\toprule", r"\rowcolor{headergray}",
-        "atom & " + header + r" \\",
-        " & " + subheader + r" \\",
-        r"\midrule",
-        *body,
-        r"\bottomrule", r"\end{tabular}", "",
-        r"\end{table}", "",
-    ]
-    print("\n".join(lines))
-
-
 # ============================================================ table 1: ao
 a = load_values(THEORY, "ao", DIFF_METHOD, outdir="save")
 atom_table_elecnuc(
@@ -188,33 +154,4 @@ atom_table(
     mu_direct_orb, orb_response, mu_ad_orb, a[f"{MOLECULE}|mu_ref"], r"\mathrm{o}",
     [f"orb {m}" for m in range(norb)],
     caption=f"{MOLECULE}, {THEORY}, orb, {DIFF_METHOD}: per-orbital dipole (alpha+beta)",
-)
-
-# ================================================ reproduction of old document's
-# tab:ao-can-ocenter / tab:mo-can-ocenter (total = elec+nuc, atomic units)
-a_ao = load_values(THEORY, "ao", DIFF_METHOD, outdir="save")
-atom_table_total_au(
-    a_ao[f"{MOLECULE}|mu_direct"] + a_ao[f"{MOLECULE}|mu_nuc"],
-    a_ao[f"{MOLECULE}|mu_K"] + a_ao[f"{MOLECULE}|mu_K_nuc"],
-    a_ao[f"{MOLECULE}|orb_1"], a_ao[f"{MOLECULE}|mu_ref"], ATOMS,
-    caption=(
-        r"Per-atom decomposition of the \ce{H2O} dipole moment at the DFT level, "
-        r"with the oxygen atom placed at the coordinate origin, using the "
-        r"ao-partitioning scheme with can orbitals, obtained via implicit diff"
-    ),
-    label="tab:ao-can-ocenter",
-)
-
-a_mo = load_values(THEORY, "mo", DIFF_METHOD, outdir="save")
-atom_table_total_au(
-    a_mo[f"{POP_METHOD}|{MOLECULE}|mu_direct"] + a_mo[f"{POP_METHOD}|{MOLECULE}|mu_nuc"],
-    a_mo[f"{POP_METHOD}|{MOLECULE}|mu_K"] + a_mo[f"{POP_METHOD}|{MOLECULE}|mu_K_nuc"],
-    a_mo[f"{POP_METHOD}|{MOLECULE}|orb_1"], a_mo[f"{POP_METHOD}|{MOLECULE}|mu_ref"], ATOMS,
-    caption=(
-        r"Per-atom decomposition of the \ce{H2O} dipole moment at the DFT level, "
-        r"with the oxygen atom placed at the coordinate origin, using the "
-        rf"mo-partitioning scheme with can orbitals and {POP_METHOD.upper()} "
-        r"populations, obtained via implicit diff"
-    ),
-    label="tab:mo-can-ocenter",
 )

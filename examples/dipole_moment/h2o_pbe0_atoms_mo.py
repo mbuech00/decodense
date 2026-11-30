@@ -30,18 +30,18 @@ stable, direction = mf.stability_check()
 # occupied orbitals
 occ_mo = np.where(mf.mo_occ == 2.0)[0]
 
-# pipek-mezey procedure with OTR
-loc = PipekMezeyOTR(mol, mf.mo_coeff[:, occ_mo])
-loc.pop_method = "iao"
-loc.conv_tol = 1e-10
-mo_coeff = loc.kernel()
+# # pipek-mezey procedure with OTR
+# loc = PipekMezeyOTR(mol, mf.mo_coeff[:, occ_mo])
+# loc.pop_method = "iao"
+# loc.conv_tol = 1e-10
+# mo_coeff = loc.kernel()
 
-# verify optimum is a true minimum
-stable, direction = loc.stability_check()
+# # verify optimum is a true minimum
+# stable, direction = loc.stability_check()
 
 # decomposition
 # default part_method = "mo"
 decomp = decodense.DecompCls(pop_method="iao", part="atoms", prop="dipole",unit="debye")
-res = decodense.main(mol, decomp, mf, mo_coeff)
+res = decodense.main(mol, decomp, mf, mf.mo_coeff[:, occ_mo])
 
 print(res)
