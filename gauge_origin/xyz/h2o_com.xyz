@@ -1,0 +1,5 @@
+3
+water, same molecule as h2o.xyz but centered at the centre of mass instead of on the oxygen atom (rotated into the x-z plane so it overlays h2o.xyz)
+O   0.0000000   0.0000000   0.1192580
+H   0.7642790   0.0000000  -0.4770330
+H  -0.7642790   0.0000000  -0.4770330

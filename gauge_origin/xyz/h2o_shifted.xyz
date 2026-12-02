@@ -1,0 +1,5 @@
+3
+water, EXACT same geometry as h2o.xyz, just the whole molecule shifted by 0.4 bohr along z
+O   0.00000000  0.00000000  0.21167090
+H  -0.75390364  0.00000000 -0.37616639
+H   0.75390364  0.00000000 -0.37616639
